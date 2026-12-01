@@ -615,6 +615,7 @@ export async function deleteStreamsPageForThreadId(
   const allStreamMessages =
     schema.tables.streamingMessages.validator.fields.state.members
       .flatMap((state) => state.fields.kind.value)
+      .filter((stateKind) => stateKind !== "streaming")
       .map((stateKind) =>
         stream(ctx.db, schema)
           .query("streamingMessages")
@@ -631,6 +632,21 @@ export async function deleteStreamsPageForThreadId(
     "stepOrder",
   ]).first();
   if (!streamMessage) {
+    // A live stream's writer conflicts with any read of its deltas, so it is
+    // aborted and left to its own cleanup, last so that no later page in this
+    // transaction reads them.
+    const live = await ctx.db
+      .query("streamingMessages")
+      .withIndex("threadId_state_order_stepOrder", (q) =>
+        q.eq("threadId", args.threadId).eq("state.kind", "streaming"),
+      )
+      .take(100);
+    for (const liveStream of live) {
+      await settleStream(ctx, liveStream, {
+        kind: "aborted",
+        reason: "Thread deleted",
+      });
+    }
     return { isDone: true, streamOrder: undefined, deltaCursor: undefined };
   }
   const result = await deletePageForStreamId(ctx, {
