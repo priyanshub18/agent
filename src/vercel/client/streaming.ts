@@ -506,6 +506,9 @@ export class DeltaStreamer<T> {
    * every part before them, and stops taking parts, for the caller to finish
    * the stream with its message save (issue #181). Resolves undefined if the
    * stream was aborted or never created.
+   *
+   * @deprecated Call {@link flushAndStopAccepting}, then finish the stream
+   * with `streamId`.
    */
   public async handOver(stepEnds: number): Promise<string | undefined> {
     const signal = this.abortController.signal;
@@ -626,8 +629,9 @@ export class DeltaStreamer<T> {
       // A #sendDelta racing the inline save on the returnImmediately path
       // will get `success === false` because the stream row is already
       // "finished". That's a benign late-write miss, not a failure —
-      // don't convert it into an abort.
-      if (this.#stoppedAccepting) {
+      // don't convert it into an abort. An abort writing its held parts
+      // stops accepting too, but there a refusal means the row ended elsewhere.
+      if (this.#stoppedAccepting && !this.#abortPromise) {
         return;
       }
       await this.#abortDelta("async abort");
@@ -686,18 +690,22 @@ export class DeltaStreamer<T> {
   public async finish() {
     this.#stopKeepAlive();
     this.#cancelScheduledFlush();
+    if (this.#creatingStreamIdPromise) {
+      this.streamId ??= await this.#creatingStreamIdPromise.catch(
+        () => undefined,
+      );
+    }
     if (!this.streamId) {
       return;
     }
     try {
-      await this.#ongoingWrite;
+      await this.#flushPendingParts();
     } catch (error) {
       if (this.abortController.signal.aborted) {
         await this.#waitForAbortCleanup();
       }
       throw error;
     }
-    await this.#sendDelta(); // #sendDelta checks aborted internally
     if (this.abortController.signal.aborted) {
       await this.#waitForAbortCleanup();
       return;
@@ -712,6 +720,9 @@ export class DeltaStreamer<T> {
   }
 
   async #abortDelta(reason: string) {
+    // Nothing is written after a failed write, even by an abort draining the
+    // parts it holds: the failed range would be a gap in the stream.
+    this.abortController.abort();
     let callbackFailure: { error: unknown } | undefined;
     try {
       await this.config.onAsyncAbort(reason);
@@ -728,14 +739,19 @@ export class DeltaStreamer<T> {
     if (callbackFailure) throw callbackFailure.error;
   }
 
+  // Parts held for the next delta are written before the stream ends, unless
+  // a failed write is what ends it.
   #abort(reason: string, waitForOngoingWrite = true): Promise<void> {
     if (!this.#abortPromise) {
       this.#stopKeepAlive();
       this.#cancelScheduledFlush();
-      this.abortController.abort();
+      const held = waitForOngoingWrite && this.#nextParts.length > 0;
+      if (held) this.#stoppedAccepting = true;
+      else this.abortController.abort();
       this.#abortPromise = this.#abortCreatedStream(
         reason,
         waitForOngoingWrite,
+        held,
       );
     }
     return this.#abortPromise;
@@ -756,13 +772,25 @@ export class DeltaStreamer<T> {
     if (writeFailure) throw writeFailure.error;
   }
 
-  async #abortCreatedStream(reason: string, waitForOngoingWrite: boolean) {
+  async #abortCreatedStream(
+    reason: string,
+    waitForOngoingWrite: boolean,
+    held: boolean,
+  ) {
+    let writeFailure: { error: unknown } | undefined;
+    if (held) {
+      try {
+        await this.#flushPendingParts();
+      } catch (error) {
+        writeFailure = { error };
+      }
+      this.abortController.abort();
+    }
     if (this.#creatingStreamIdPromise) {
       this.streamId ??= await this.#creatingStreamIdPromise;
     }
     if (!this.streamId) return;
-    let writeFailure: { error: unknown } | undefined;
-    if (waitForOngoingWrite) {
+    if (waitForOngoingWrite && !held) {
       try {
         await this.#ongoingWrite;
       } catch (error) {
