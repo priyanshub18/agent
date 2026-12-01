@@ -46,7 +46,11 @@ import {
   decodeToolJsonFields,
   encodeToolJsonFields,
 } from "../streaming/toolJson.js";
-import { toolPartFields } from "../streaming/toolDetails.js";
+import {
+  resultDetails,
+  toolPartDetails,
+  toolPartFields,
+} from "../streaming/toolDetails.js";
 
 export type UIStatus = "streaming" | MessageStatus;
 
@@ -140,12 +144,36 @@ export async function fromUIMessages<METADATA = unknown>(
       );
       const cited = citations.some((partCitations) => partCitations?.length);
       let textPartIndex = 0;
+      const toolDetails = new Map(
+        uiMessage.parts.flatMap((part) =>
+          part.type === "dynamic-tool" || part.type.startsWith("tool-")
+            ? [
+                [
+                  (part as { toolCallId: string }).toolCallId,
+                  toolPartDetails(part),
+                ] as const,
+              ]
+            : [],
+        ),
+      );
       return modelMessages
         .map((modelMessage, i) => {
           if (modelMessage.content.length === 0) {
             return undefined;
           }
           const message = fromModelMessage(modelMessage);
+          if (toolDetails.size && Array.isArray(message.content)) {
+            message.content = message.content.map((part) => {
+              const details =
+                "toolCallId" in part && toolDetails.get(part.toolCallId);
+              if (!details) return part;
+              return part.type === "tool-call"
+                ? { ...part, ...details }
+                : part.type === "tool-result"
+                  ? { ...part, ...resultDetails(details) }
+                  : part;
+            }) as typeof message.content;
+          }
           if (cited && Array.isArray(message.content)) {
             message.content = message.content.map((part) => {
               if (part.type !== "text") {

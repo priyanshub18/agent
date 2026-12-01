@@ -14,6 +14,7 @@ import {
   Agent,
   createThread,
   createTool,
+  fromUIMessages,
   listUIMessages,
   toUIMessages,
 } from "../index.js";
@@ -270,6 +271,46 @@ describe("tool part details after reload", () => {
         type: "dynamic-tool",
         toolName: "lookup",
         state: "input-available",
+        title: "Lookup",
+        toolMetadata: { source: "mcp-lookup" },
+      },
+    });
+  });
+
+  test("a tool part saved from a UI message reloads as the same part", async () => {
+    const docs = await fromUIMessages(
+      [
+        {
+          id: "ui-1",
+          key: "thread-0-0",
+          order: 0,
+          stepOrder: 0,
+          status: "success",
+          role: "assistant",
+          text: "",
+          _creationTime: 0,
+          parts: [
+            {
+              type: "dynamic-tool",
+              toolName: "lookup",
+              toolCallId: "c-lookup",
+              state: "output-available",
+              input: { city: "Paris" },
+              output: "found",
+              title: "Lookup",
+              toolMetadata: { source: "mcp-lookup" },
+            },
+          ],
+        },
+      ],
+      { threadId: "thread" },
+    );
+    const [message] = toUIMessages(docs);
+    expect(toolParts(message.parts)).toStrictEqual({
+      "c-lookup": {
+        type: "dynamic-tool",
+        toolName: "lookup",
+        state: "output-available",
         title: "Lookup",
         toolMetadata: { source: "mcp-lookup" },
       },
