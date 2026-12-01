@@ -340,6 +340,81 @@ describe("streams", () => {
     },
   );
 
+  test.each<
+    [
+      string,
+      (
+        t: ReturnType<typeof initConvexTest>,
+        threadId: Id<"threads">,
+      ) => Promise<unknown>,
+    ]
+  >([
+    [
+      "deleteAllForThreadIdAsync",
+      (t, threadId) =>
+        t.mutation(api.threads.deleteAllForThreadIdAsync, { threadId }),
+    ],
+    [
+      "deleteAllForThreadIdSync",
+      (t, threadId) =>
+        t.action(api.threads.deleteAllForThreadIdSync, { threadId }),
+    ],
+    [
+      "deleteAllForUserIdAsync",
+      (t) => t.mutation(api.users.deleteAllForUserIdAsync, { userId: "live" }),
+    ],
+    [
+      "deleteAllStreamsForThreadIdAsync",
+      (t, threadId) =>
+        t.mutation(api.streams.deleteAllStreamsForThreadIdAsync, { threadId }),
+    ],
+  ])(
+    "%s aborts a live stream and leaves its deltas to the stream's cleanup",
+    async (_, deleteAll) => {
+      vi.useFakeTimers();
+
+      const t = initConvexTest();
+      const thread = await t.mutation(api.threads.createThread, {
+        userId: "live",
+      });
+      const threadId = thread._id as Id<"threads">;
+      const streamId = await t.mutation(api.streams.create, {
+        threadId,
+        order: 0,
+        stepOrder: 0,
+        format: "UIMessageChunk",
+      });
+      const delta = (start: number) => ({
+        streamId,
+        start,
+        end: start + 1,
+        parts: [{ type: "text-delta", id: "t", delta: "word " }],
+      });
+      expect(await t.mutation(api.streams.addDelta, delta(0))).toBe(true);
+
+      await deleteAll(t, threadId);
+      for (let i = 0; i < 5; i++) {
+        vi.advanceTimersByTime(1000);
+        await t.finishInProgressScheduledFunctions();
+      }
+
+      // Deleting a live stream's deltas conflicts with each of its writes.
+      expect(
+        await t.run((ctx) => ctx.db.get("streamingMessages", streamId)),
+      ).toMatchObject({ state: { kind: "aborted", reason: "Thread deleted" } });
+      expect(await countDeltas(t, streamId)).toBe(1);
+      expect(await t.mutation(api.streams.addDelta, delta(1))).toBe(false);
+
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      expect(
+        await t.run(async (ctx) => ({
+          streams: (await ctx.db.query("streamingMessages").collect()).length,
+          deltas: (await ctx.db.query("streamDeltas").collect()).length,
+        })),
+      ).toEqual({ streams: 0, deltas: 0 });
+    },
+  );
+
   test.each([
     ["numbers", { parts: [{ type: "data", data: Array(1000).fill(0) }] }],
     [
